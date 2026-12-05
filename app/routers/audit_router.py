@@ -15,7 +15,6 @@ Also aliased under /api/merchandising/... and /api/v2/... for full backward comp
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
 import uuid
 from collections import Counter
@@ -23,11 +22,11 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile, status
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy import asc, desc, func
+from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, get_db
-from app.models import AuditIssueRecord, AuditStage, Outlet, ShelfAudit
+from app.models import AuditIssueRecord, Outlet, ShelfAudit
 from app.schemas import (
     AuditAnalyzeRequest,
     AuditAsyncResponse,
@@ -41,6 +40,7 @@ from app.schemas import (
     TrendsAndAlertsModule,
 )
 from app.services.ai_service import AIServiceError, analyze_shelf_audit
+from app.services.upload_validation import validate_image_upload
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,46 @@ router = APIRouter(prefix="/merchandising", tags=["Retail Merchandising Audit & 
 
 # Backward-compatibility router for existing integrations: /api/v2/...
 compat_v2_router = APIRouter(prefix="/api/v2", tags=["Retail Merchandising Audit & Analytics"], include_in_schema=False)
+
+# Audit rows that do not (yet) hold a finished report
+_INCOMPLETE_STATUSES = ("PENDING", "PROCESSING", "FAILED")
+
+
+def _completed_audit_filter():
+    return ShelfAudit.status.notin_(_INCOMPLETE_STATUSES)
+
+
+async def _read_image_upload(file: UploadFile) -> bytes:
+    """Read an uploaded photo, rejecting empty or oversized files before any AI spend."""
+    content = await file.read()
+    validate_image_upload(content, file.content_type)
+    return content
+
+
+def _product_category(product: Dict[str, Any], fallback: str = "General") -> str:
+    """Category of a detected product: matched catalogue category, else the fixture category."""
+    if product.get("category"):
+        return str(product["category"])
+    for key in ("catalogue_suggestions", "candidates"):
+        sugg = product.get(key) or []
+        if sugg and isinstance(sugg[0], dict) and sugg[0].get("category_name"):
+            return str(sugg[0]["category_name"])
+    return fallback
+
+
+def _is_pran_product(product: Dict[str, Any]) -> bool:
+    bclass = product.get("brand_class")
+    if bclass:
+        return str(bclass).lower() == "pran"
+    return "PRAN" in str(product.get("brand") or "").upper()
+
+
+def _is_competitor_product(product: Dict[str, Any]) -> bool:
+    bclass = product.get("brand_class")
+    if bclass:
+        return str(bclass).lower() == "competitor"
+    return "PRAN" not in str(product.get("brand") or "").upper()
+
 
 # ── Seed demo outlets if empty ──────────────────────────────────────────────────
 
@@ -228,19 +268,21 @@ async def run_shelf_audit_file(
     merchandiser_id: Optional[str] = Form(None),
     db: Session = Depends(get_db),
 ) -> ShelfAuditReport:
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
-    payload = AuditAnalyzeRequest(
-        image=None,
-        image_url=None,
-        outlet_id=outlet_id,
-        visit_id=visit_id,
-        audit_stage=audit_stage,
-        merchandiser_id=merchandiser_id,
+    content = await _read_image_upload(file)
+    # Outlet lookup, model call and persistence are all blocking: run them off the event loop.
+    return await run_in_threadpool(
+        _run_shelf_audit_file_sync, db, content, outlet_id, visit_id, audit_stage, merchandiser_id
     )
 
+
+def _run_shelf_audit_file_sync(
+    db: Session,
+    content: bytes,
+    outlet_id: Optional[str],
+    visit_id: Optional[str],
+    audit_stage: Optional[str],
+    merchandiser_id: Optional[str],
+) -> ShelfAuditReport:
     target_sos = 45.0
     expected_skus = None
     if outlet_id:
@@ -250,8 +292,7 @@ async def run_shelf_audit_file(
             expected_skus = outlet_rec.expected_skus
 
     try:
-        report = await run_in_threadpool(
-            analyze_shelf_audit,
+        report = analyze_shelf_audit(
             image_input=content,
             outlet_id=outlet_id,
             visit_id=visit_id,
@@ -320,10 +361,15 @@ def _run_shelf_audit_async_worker(
         )
     except Exception as exc:
         logger.exception("Async shelf audit %s failed: %s", audit_id, exc)
-        rec = db.query(ShelfAudit).filter(ShelfAudit.id == audit_id).first()
-        if rec:
-            rec.status = "FAILED"
-            db.commit()
+        try:
+            db.rollback()
+            rec = db.query(ShelfAudit).filter(ShelfAudit.id == audit_id).first()
+            if rec:
+                rec.status = "FAILED"
+                rec.full_analysis = {"error": str(exc)[:2000]}
+                db.commit()
+        except Exception:
+            logger.exception("Could not mark async audit %s as FAILED", audit_id)
     finally:
         db.close()
 
@@ -409,9 +455,7 @@ async def run_shelf_audit_file_async(
     merchandiser_id: Optional[str] = Form(None),
     db: Session = Depends(get_db),
 ) -> AuditAsyncResponse:
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    content = await _read_image_upload(file)
 
     target_sos = 45.0
     expected_skus = None
@@ -471,10 +515,12 @@ def get_audit_by_id(audit_id: str, db: Session = Depends(get_db)):
             "created_at": rec.created_at,
         }
     if rec.status == "FAILED":
+        error_detail = (rec.full_analysis or {}).get("error") if isinstance(rec.full_analysis, dict) else None
         return {
             "audit_id": rec.id,
             "status": "FAILED",
             "message": "Shelf audit analysis encountered an error.",
+            "error": error_detail,
             "created_at": rec.created_at,
         }
     if rec.full_analysis:
@@ -542,8 +588,8 @@ def get_management_dashboard(
     category: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ) -> ManagementDashboardResponse:
-    # Base query for audits
-    audits_query = db.query(ShelfAudit)
+    # Base query: finished audits only (in-flight / failed rows have no score yet)
+    audits_query = db.query(ShelfAudit).filter(_completed_audit_filter())
 
     if territory:
         audits_query = audits_query.join(Outlet, ShelfAudit.outlet_id == Outlet.id).filter(Outlet.territory == territory)
@@ -556,7 +602,11 @@ def get_management_dashboard(
         filtered_audits = []
         for a in matching_audits:
             if a.full_analysis and "detected_products" in a.full_analysis:
-                if any(cat_lower in (p.get("category") or "").lower() or cat_lower in (p.get("product_name") or "").lower() for p in a.full_analysis["detected_products"]):
+                fixture = str(a.full_analysis.get("fixture_category") or "")
+                if cat_lower in fixture.lower() or any(
+                    cat_lower in _product_category(p, "").lower() or cat_lower in (p.get("product_name") or "").lower()
+                    for p in a.full_analysis["detected_products"]
+                ):
                     filtered_audits.append(a)
         matching_audits = filtered_audits
 
@@ -567,10 +617,12 @@ def get_management_dashboard(
     outlets_covered = len(distinct_outlet_ids)
 
     # Aggregates from audits
+    scored = [a.res_score for a in matching_audits if a.res_score is not None]
     if total_audits > 0:
         avg_sos = sum((a.pran_shelf_share_pct or 0.0) for a in matching_audits) / total_audits
-        avg_score = sum((a.res_score or 0.0) for a in matching_audits) / total_audits
-        failed_count = sum(1 for a in matching_audits if (a.res_score or 0.0) < 65.0)
+        # "No PRAN detected" audits carry a null score: exclude them from the mean
+        avg_score = (sum(scored) / len(scored)) if scored else 0.0
+        failed_count = sum(1 for sc in scored if sc < 65.0)
         total_gaps = sum((a.visible_gaps_count or 0) for a in matching_audits)
     else:
         avg_sos = 0.0
@@ -613,22 +665,24 @@ def get_management_dashboard(
 
     for a in matching_audits:
         if a.full_analysis and "detected_products" in a.full_analysis:
+            fixture = str(a.full_analysis.get("fixture_category") or "General").title()
             for p in a.full_analysis["detected_products"]:
                 facings = int(p.get("facing_count") or 1)
-                brand = str(p.get("brand") or "PRAN").upper()
-                cname = p.get("category") or "General"
+                is_pran = _is_pran_product(p)
+                is_comp = _is_competitor_product(p)
+                cname = _product_category(p, fixture)
 
                 if cname not in cat_dict:
                     cat_dict[cname] = {"pran": 0, "comp": 0}
 
-                if "PRAN" in brand:
+                if is_pran:
                     cat_dict[cname]["pran"] += facings
-                else:
+                elif is_comp:
                     cat_dict[cname]["comp"] += facings
 
-                if p.get("shelf_level") == "eye_level":
+                if p.get("shelf_level") == "eye_level" and (is_pran or is_comp):
                     total_eye_facings += facings
-                    if "PRAN" in brand:
+                    if is_pran:
                         pran_eye_facings += facings
 
     if total_eye_facings > 0:
@@ -639,7 +693,7 @@ def get_management_dashboard(
         golden_shelf_eye_level_pran_pct = 0.0
 
     category_shares = []
-    for cname, counts in cat_dict.items():
+    for cname, counts in sorted(cat_dict.items(), key=lambda kv: -(kv[1]["pran"] + kv[1]["comp"])):
         tot = counts["pran"] + counts["comp"]
         if tot > 0:
             category_shares.append({
@@ -723,6 +777,7 @@ def get_management_dashboard(
             func.count(ShelfAudit.id).label("audits_count")
         )
         .outerjoin(Outlet, ShelfAudit.outlet_id == Outlet.id)
+        .filter(_completed_audit_filter())
         .group_by(func.coalesce(Outlet.territory, "Unassigned Territory"))
         .order_by(desc("avg_sos"))
         .all()
@@ -755,6 +810,8 @@ def get_management_dashboard(
             func.avg(ShelfAudit.competitor_shelf_share_pct).label("avg_comp_sos")
         )
         .outerjoin(Outlet, ShelfAudit.outlet_id == Outlet.id)
+        .filter(_completed_audit_filter())
+        .filter(ShelfAudit.res_score.isnot(None))
     )
     if territory:
         exception_query = exception_query.filter(Outlet.territory == territory)

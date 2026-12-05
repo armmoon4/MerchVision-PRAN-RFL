@@ -33,6 +33,22 @@ class Settings(BaseSettings):
     # OpenRouter reasoning control ("none", "low", "medium", "high") for Gemini 3.7 Flash
     openrouter_reasoning_effort: str = "low"
     openrouter_reasoning_max_tokens: int = 1024
+    # OpenRouter provider routing for the same model: "latency" (default) picks the
+    # fastest healthy host; "throughput" / "price" / "" (OpenRouter default balancing).
+    openrouter_provider_sort: str = "latency"
+
+    # Retries for transient AI errors only (429 / 5xx / timeouts / connection drops).
+    ai_max_retries: int = 2
+    # Hedged requests (tail-latency cut): if the model has produced no output after this
+    # many seconds, fire one backup request and keep whichever answers first; the loser
+    # is cancelled. Typical time-to-first-token is ~3 s, so this only fires on stalls.
+    # 0 disables hedging.
+    ai_hedge_after_seconds: float = 6.0
+    # Model for the hedged backup. A different model runs on separate provider capacity,
+    # so a backup still helps when the primary model's queue is congested (the usual cause
+    # of slow first tokens). gemini-3.8-flash matched 3.7 on the accuracy benchmark.
+    # Empty = reuse the primary model.
+    ai_hedge_model: str = "google/gemini-3.8-flash"
 
     # ── Google Gemini Direct ──────────────────────────────────────────────────
     gemini_api_key: str = ""

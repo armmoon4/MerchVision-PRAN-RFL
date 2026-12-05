@@ -16,6 +16,7 @@ import logging
 from typing import Any, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -35,7 +36,6 @@ from app.schemas import (
     TokenRouteResponse,
     TokenStatsResponse,
     TokenUsage,
-    UploadResultResponse,
 )
 from app.services.ai_service import (
     AIServiceError,
@@ -191,22 +191,28 @@ def get_token_stats(db: Session = Depends(get_db)) -> TokenStatsResponse:
     """
     Aggregates global token consumption, USD expenditure, and scan averages from both shelf audits and rack uploads.
     """
-    settings = get_settings()
+    def _sums(model, *filters):
+        row = db.query(
+            func.count(model.id),
+            func.coalesce(func.sum(model.input_tokens), 0),
+            func.coalesce(func.sum(model.output_tokens), 0),
+            func.coalesce(func.sum(model.total_tokens), 0),
+            func.coalesce(func.sum(model.estimated_cost_usd), 0.0),
+        ).filter(*filters).one()
+        return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), int(row[3] or 0), float(row[4] or 0.0)
 
-    rack_completed = (
-        db.query(RackUpload)
-        .filter(RackUpload.status == ProcessingStatus.COMPLETED)
-        .all()
+    # Aggregated in SQL: never loads the (large) report JSON of every audit row
+    rack_n, rack_in, rack_out, rack_tok, rack_cost = _sums(RackUpload, RackUpload.status == ProcessingStatus.COMPLETED)
+    shelf_n, shelf_in, shelf_out, shelf_tok, shelf_cost = _sums(
+        ShelfAudit, ShelfAudit.status.notin_(("PENDING", "PROCESSING", "FAILED"))
     )
-    shelf_audits = db.query(ShelfAudit).all()
+    total_scans = db.query(func.count(RackUpload.id)).scalar() + db.query(func.count(ShelfAudit.id)).scalar()
+    completed_scans = rack_n + shelf_n
 
-    total_scans = db.query(RackUpload).count() + len(shelf_audits)
-    completed_scans = len(rack_completed) + len(shelf_audits)
-
-    total_in = sum((r.input_tokens or 0) for r in rack_completed) + sum((s.input_tokens or 0) for s in shelf_audits)
-    total_out = sum((r.output_tokens or 0) for r in rack_completed) + sum((s.output_tokens or 0) for s in shelf_audits)
-    total_tok = sum((r.total_tokens or 0) for r in rack_completed) + sum((s.total_tokens or 0) for s in shelf_audits)
-    total_cost = sum((r.estimated_cost_usd or 0.0) for r in rack_completed) + sum((s.estimated_cost_usd or 0.0) for s in shelf_audits)
+    total_in = rack_in + shelf_in
+    total_out = rack_out + shelf_out
+    total_tok = rack_tok + shelf_tok
+    total_cost = rack_cost + shelf_cost
 
     avg_tokens = round(total_tok / completed_scans, 2) if completed_scans > 0 else 0.0
     avg_cost = round(total_cost / completed_scans, 6) if completed_scans > 0 else 0.0
@@ -390,7 +396,7 @@ def get_token_history(
     for s in shelf_rows:
         combined.append({
             "upload_id": s.id,
-            "status": "COMPLETED",
+            "status": s.status if s.status in ("PENDING", "PROCESSING", "FAILED") else "COMPLETED",
             "source": "shelf_audit",
             "input_tokens": s.input_tokens or 0,
             "output_tokens": s.output_tokens or 0,

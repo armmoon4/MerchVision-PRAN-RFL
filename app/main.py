@@ -24,8 +24,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import logging
-import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 import uuid
 from pathlib import Path
 
@@ -35,7 +34,6 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
-    Form,
     HTTPException,
     Query,
     Request,
@@ -44,18 +42,20 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import Base, SessionLocal, engine, get_db, init_db
+from app.database import SessionLocal, get_db, init_db
 from app.models import ProcessingStatus, RackUpload
 from app.schemas import (
     AnalysisSummaryResponse,
-    AnalyzeImageRequest,
     AnalyzeRequest,
     CatalogueSuggestion,
     DeleteResponse,
@@ -69,6 +69,7 @@ from app.schemas import (
     UploadUrlRequest,
 )
 from app.services.ai_service import AIServiceError, analyze_rack_image
+from app.services.upload_validation import validate_image_upload
 from app.services.items_db_service import (
     get_catalogue_stats,
     load_items_db,
@@ -120,6 +121,9 @@ app = FastAPI(
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 
+# Compress JSON reports and the ~100 KB UI page (typically 70-85% smaller on the wire).
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
@@ -127,6 +131,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Same 422 shape as FastAPI's default, but binary request bodies (e.g. a file posted to a
+    JSON endpoint) are summarised instead of echoed — echoing them crashed encoding with a 500."""
+    errors = []
+    for err in exc.errors():
+        err = dict(err)
+        if isinstance(err.get("input"), (bytes, bytearray)):
+            err["input"] = f"<{len(err['input'])} bytes of non-JSON body>"
+        errors.append(err)
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": jsonable_encoder(errors)})
+
 
 # ── Merchandising Audit & Token Router APIs ────────────────────────────────────
 
@@ -176,6 +194,64 @@ def _build_upload_result_response(row: RackUpload) -> UploadResultResponse:
         error_message=row.error_message,
         created_at=row.created_at,
         updated_at=row.updated_at,
+    )
+
+
+def _run_direct_analysis(db: Session, image_input: str | bytes, image_ref: str) -> DirectAnalyzeResponse:
+    """
+    Synchronous single-call analysis: create history row, run AI, persist, respond.
+    Always executed in the thread pool so DB I/O and the model call never block the event loop.
+    """
+    db_row = RackUpload(
+        id=str(uuid.uuid4()),
+        image_url=image_ref,
+        image_key="",
+        status=ProcessingStatus.PROCESSING,
+    )
+    db.add(db_row)
+    db.commit()
+
+    try:
+        ai_res = analyze_rack_image(image_input)
+    except AIServiceError as exc:
+        db_row.status = ProcessingStatus.FAILED
+        db_row.error_message = str(exc)
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI Vision Analysis failed: {exc}",
+        )
+
+    products = ai_res.get("products", [])
+    usage = ai_res.get("token_usage", {})
+    db_row.detected_products = products
+    db_row.input_tokens = usage.get("input_tokens", 0)
+    db_row.output_tokens = usage.get("output_tokens", 0)
+    db_row.total_tokens = usage.get("total_tokens", 0)
+    db_row.estimated_cost_usd = usage.get("estimated_cost_usd", 0.0)
+    db_row.ai_raw_response = ai_res.get("raw_text")
+    db_row.status = ProcessingStatus.COMPLETED
+    db.commit()
+
+    token_usage_obj = TokenUsage(
+        input_tokens=db_row.input_tokens or 0,
+        output_tokens=db_row.output_tokens or 0,
+        total_tokens=db_row.total_tokens or 0,
+        estimated_cost_usd=db_row.estimated_cost_usd or 0.0,
+        cached=bool(usage.get("cached", False)),
+    )
+    return DirectAnalyzeResponse(
+        upload_id=db_row.id,
+        status=ProcessingStatus.COMPLETED,
+        image_url=db_row.image_url,
+        detected_products=products,
+        token_usage=token_usage_obj,
+        input_tokens=token_usage_obj.input_tokens,
+        output_tokens=token_usage_obj.output_tokens,
+        total_tokens=token_usage_obj.total_tokens,
+        estimated_cost_usd=token_usage_obj.estimated_cost_usd,
+        error_message=None,
+        created_at=db_row.created_at,
     )
 
 
@@ -275,9 +351,13 @@ async def audit_image_only_alias(
             db=db,
         )
     else:
-        body = await request.json()
-        req_obj = AuditAnalyzeRequest(**body)
-        return run_shelf_audit(payload=req_obj, db=db)
+        try:
+            body = await request.json()
+            req_obj = AuditAnalyzeRequest(**body)
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Invalid JSON body: {exc}")
+        # run_shelf_audit is synchronous (model call + DB); never run it on the event loop.
+        return await run_in_threadpool(run_shelf_audit, payload=req_obj, db=db)
 
 
 # ── System & UI Endpoints ─────────────────────────────────────────────────────
@@ -299,7 +379,8 @@ def get_ui():
     """Serves the interactive web UI if testui.html is present."""
     ui_path = Path("testui.html")
     if ui_path.exists():
-        return FileResponse(ui_path)
+        # Revalidate on every load so a redeployed UI is never served stale from browser cache.
+        return FileResponse(ui_path, headers={"Cache-Control": "no-cache"})
     return HTMLResponse("<h1>PRAN-RFL Rack Recognition System</h1><p><a href='/docs'>Swagger API Docs</a></p>")
 
 
@@ -482,61 +563,7 @@ async def analyze_image_direct(
         if (image_input.startswith(("http://", "https://", "s3://")) and len(image_input) < 2000)
         else "base64_upload"
     )
-
-    # ── Create DB record for analytics / history ───────────────────────────────
-    upload_id = str(uuid.uuid4())
-    db_row = RackUpload(
-        id=upload_id,
-        image_url=image_ref,
-        image_key="",
-        status=ProcessingStatus.PROCESSING,
-    )
-    db.add(db_row)
-    db.commit()
-
-    # ── Download → temp file → Gemini → delete → result ───────────────────────
-    try:
-        ai_res = await run_in_threadpool(analyze_rack_image, image_input)
-        products = ai_res.get("products", [])
-        usage = ai_res.get("token_usage", {})
-
-        db_row.detected_products = products
-        db_row.input_tokens = usage.get("input_tokens", 0)
-        db_row.output_tokens = usage.get("output_tokens", 0)
-        db_row.total_tokens = usage.get("total_tokens", 0)
-        db_row.estimated_cost_usd = usage.get("estimated_cost_usd", 0.0)
-        db_row.ai_raw_response = ai_res.get("raw_text")
-        db_row.status = ProcessingStatus.COMPLETED
-        db.commit()
-
-        token_usage_obj = TokenUsage(
-            input_tokens=db_row.input_tokens or 0,
-            output_tokens=db_row.output_tokens or 0,
-            total_tokens=db_row.total_tokens or 0,
-            estimated_cost_usd=db_row.estimated_cost_usd or 0.0,
-        )
-
-        return DirectAnalyzeResponse(
-            upload_id=db_row.id,
-            status=ProcessingStatus.COMPLETED,
-            image_url=db_row.image_url,
-            detected_products=products,
-            token_usage=token_usage_obj,
-            input_tokens=token_usage_obj.input_tokens,
-            output_tokens=token_usage_obj.output_tokens,
-            total_tokens=token_usage_obj.total_tokens,
-            estimated_cost_usd=token_usage_obj.estimated_cost_usd,
-            error_message=None,
-            created_at=db_row.created_at,
-        )
-    except AIServiceError as exc:
-        db_row.status = ProcessingStatus.FAILED
-        db_row.error_message = str(exc)
-        db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI Vision Analysis failed: {exc}",
-        )
+    return await run_in_threadpool(_run_direct_analysis, db, image_input, image_ref)
 
 
 @app.post(
@@ -584,78 +611,9 @@ async def analyze_file_direct(
     Accepts an uploaded image file, processes it purely in-memory (no saving to disk),
     and returns detected products, token metrics, and estimated USD cost.
     """
-    content_type = (file.content_type or "").lower()
-    if content_type not in settings.allowed_image_types:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Unsupported file type: '{content_type}'. "
-                f"Allowed types: {', '.join(settings.allowed_image_types)}"
-            ),
-        )
-
     image_bytes = await file.read()
-    if len(image_bytes) > settings.max_upload_size_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"File too large ({len(image_bytes) / 1024 / 1024:.1f} MB). "
-                f"Maximum allowed: {settings.max_upload_size_mb} MB."
-            ),
-        )
-
-    upload_id = str(uuid.uuid4())
-    db_row = RackUpload(
-        id=upload_id,
-        image_url="direct_file_upload_in_memory",
-        image_key="",
-        status=ProcessingStatus.PROCESSING,
-    )
-    db.add(db_row)
-    db.commit()
-
-    try:
-        ai_res = await run_in_threadpool(analyze_rack_image, image_bytes)
-        products = ai_res.get("products", [])
-        usage = ai_res.get("token_usage", {})
-
-        db_row.detected_products = products
-        db_row.input_tokens = usage.get("input_tokens", 0)
-        db_row.output_tokens = usage.get("output_tokens", 0)
-        db_row.total_tokens = usage.get("total_tokens", 0)
-        db_row.estimated_cost_usd = usage.get("estimated_cost_usd", 0.0)
-        db_row.ai_raw_response = ai_res.get("raw_text")
-        db_row.status = ProcessingStatus.COMPLETED
-        db.commit()
-
-        token_usage_obj = TokenUsage(
-            input_tokens=db_row.input_tokens or 0,
-            output_tokens=db_row.output_tokens or 0,
-            total_tokens=db_row.total_tokens or 0,
-            estimated_cost_usd=db_row.estimated_cost_usd or 0.0,
-        )
-
-        return DirectAnalyzeResponse(
-            upload_id=db_row.id,
-            status=ProcessingStatus.COMPLETED,
-            image_url=db_row.image_url,
-            detected_products=products,
-            token_usage=token_usage_obj,
-            input_tokens=token_usage_obj.input_tokens,
-            output_tokens=token_usage_obj.output_tokens,
-            total_tokens=token_usage_obj.total_tokens,
-            estimated_cost_usd=token_usage_obj.estimated_cost_usd,
-            error_message=None,
-            created_at=db_row.created_at,
-        )
-    except AIServiceError as exc:
-        db_row.status = ProcessingStatus.FAILED
-        db_row.error_message = str(exc)
-        db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI Vision Analysis failed: {exc}",
-        )
+    validate_image_upload(image_bytes, file.content_type)
+    return await run_in_threadpool(_run_direct_analysis, db, image_bytes, "direct_file_upload_in_memory")
 
 
 @app.post(
@@ -731,25 +689,8 @@ async def create_upload(
     Accept a rack photo file, read into memory, create DB row with status=PENDING,
     return 202 immediately, then run AI analysis in the background without writing to disk.
     """
-    content_type = (file.content_type or "").lower()
-    if content_type not in settings.allowed_image_types:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Unsupported file type: '{content_type}'. "
-                f"Allowed types: {', '.join(settings.allowed_image_types)}"
-            ),
-        )
-
     image_bytes = await file.read()
-    if len(image_bytes) > settings.max_upload_size_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"File too large ({len(image_bytes) / 1024 / 1024:.1f} MB). "
-                f"Maximum allowed: {settings.max_upload_size_mb} MB."
-            ),
-        )
+    validate_image_upload(image_bytes, file.content_type)
 
     upload_id = str(uuid.uuid4())
     db_row = RackUpload(
@@ -949,35 +890,35 @@ def get_analysis_summary(db: Session = Depends(get_db)) -> AnalysisSummaryRespon
     Returns high-level statistics across all scanned racks, including total input tokens,
     output tokens, total tokens, total USD cost, average tokens per image, and top detected items.
     """
-    total_scans = db.query(RackUpload).count()
-    completed_scans = db.query(RackUpload).filter(RackUpload.status == ProcessingStatus.COMPLETED).count()
-    processing_scans = db.query(RackUpload).filter(RackUpload.status == ProcessingStatus.PROCESSING).count()
-    pending_scans = db.query(RackUpload).filter(RackUpload.status == ProcessingStatus.PENDING).count()
-    failed_scans = db.query(RackUpload).filter(RackUpload.status == ProcessingStatus.FAILED).count()
-
-    # Aggregate completed rows for detection and token statistics
-    completed_rows = (
-        db.query(RackUpload)
-        .filter(RackUpload.status == ProcessingStatus.COMPLETED)
-        .all()
+    # One GROUP BY instead of five COUNT queries
+    status_counts: dict[Any, int] = dict(
+        db.query(RackUpload.status, func.count(RackUpload.id)).group_by(RackUpload.status).all()
     )
+    completed_scans = status_counts.get(ProcessingStatus.COMPLETED, 0)
+    processing_scans = status_counts.get(ProcessingStatus.PROCESSING, 0)
+    pending_scans = status_counts.get(ProcessingStatus.PENDING, 0)
+    failed_scans = status_counts.get(ProcessingStatus.FAILED, 0)
+    total_scans = sum(status_counts.values())
+
+    # Token totals aggregated in the database
+    completed_filter = RackUpload.status == ProcessingStatus.COMPLETED
+    sums = db.query(
+        func.coalesce(func.sum(RackUpload.input_tokens), 0),
+        func.coalesce(func.sum(RackUpload.output_tokens), 0),
+        func.coalesce(func.sum(RackUpload.total_tokens), 0),
+        func.coalesce(func.sum(RackUpload.estimated_cost_usd), 0.0),
+    ).filter(completed_filter).one()
+    total_input_tokens = int(sums[0] or 0)
+    total_output_tokens = int(sums[1] or 0)
+    total_tokens = int(sums[2] or 0)
+    total_cost_usd = float(sums[3] or 0.0)
 
     product_totals: dict[str, int] = defaultdict(int)
     product_appearances: dict[str, int] = defaultdict(int)
     total_products_detected = 0
 
-    total_input_tokens = 0
-    total_output_tokens = 0
-    total_tokens = 0
-    total_cost_usd = 0.0
-
-    for row in completed_rows:
-        total_input_tokens += row.input_tokens or 0
-        total_output_tokens += row.output_tokens or 0
-        total_tokens += row.total_tokens or 0
-        total_cost_usd += row.estimated_cost_usd or 0.0
-
-        products_json = row.detected_products
+    # Only the product JSON column is needed for top-product statistics
+    for (products_json,) in db.query(RackUpload.detected_products).filter(completed_filter).yield_per(500):
         if not isinstance(products_json, list):
             continue
         seen_in_scan: set[str] = set()
@@ -1151,25 +1092,38 @@ def delete_upload(
 # ── Frontend Reverse Proxy (Must remain at the very bottom of the file) ───────
 
 
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#e11d2a"/>'
+    '<path d="M9 22V10h7a4 4 0 0 1 0 8h-4v4z" fill="#fff"/></svg>'
+)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(content=_FAVICON_SVG, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+
+_frontend_client: httpx.AsyncClient | None = None
+
+
 @app.get("/{file_path:path}", include_in_schema=False)
 async def proxy_frontend_fallback(file_path: str):
     """
     Catch-all route to proxy remaining GET requests to an external service (e.g. Next.js / Vite on port 3000).
     Placed at the bottom so it only handles paths that do not match existing API routes.
     """
+    global _frontend_client
+    if _frontend_client is None:
+        _frontend_client = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=1.0))
     target_url = f"http://localhost:3000/{file_path}"
-    async with httpx.AsyncClient() as client:
-        try:
-            external_res = await client.get(target_url)
-            incoming_content_type = external_res.headers.get("content-type", "application/octet-stream")
-            return Response(
-                content=external_res.content,
-                media_type=incoming_content_type,
-                status_code=external_res.status_code,
-            )
-        except httpx.RequestError as exc:
-            logger.error("Proxy connection failed to target %s: %s", target_url, exc)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to connect to frontend server at http://localhost:3000. Error: {exc}",
-            )
+    try:
+        external_res = await _frontend_client.get(target_url)
+    except httpx.RequestError as exc:
+        # No frontend dev server running: an unknown path is simply not found.
+        logger.debug("Frontend proxy unavailable for %s: %s", target_url, exc)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Not Found: /{file_path}")
+    return Response(
+        content=external_res.content,
+        media_type=external_res.headers.get("content-type", "application/octet-stream"),
+        status_code=external_res.status_code,
+    )

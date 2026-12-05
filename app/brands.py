@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Set
 
@@ -96,15 +97,44 @@ COMPETITOR_BRANDS: Set[str] = {
 }
 
 _EXTENDED_REGISTRY: Set[str] | None = None
+_PRAN_PATTERN: "re.Pattern[str] | None" = None
+
+# Only catalogue-derived tokens containing one of these PRAN brand stems are
+# accepted into the registry. Sub-category names in itemsdb.csv are mostly
+# generic category labels ("120-Dairy", "Honey", "Shampoo", "Potato") — adding
+# those as "brands" made any competitor product mentioning them count as PRAN,
+# inflating PRAN share-of-shelf and the Retail Execution Score.
+_PRAN_BRAND_STEMS = (
+    "pran", "bisk", "b.club", "froot", "drinko", "potata", "shero", "europa", "mama",
+)
+
+
+def _is_valid_dynamic_token(token: str) -> bool:
+    return (
+        len(token) >= 4
+        and not token.isdigit()
+        and token not in GENERIC_CATEGORY_WORDS
+        and not any(comp in token for comp in COMPETITOR_BRANDS)
+        and any(stem in token for stem in _PRAN_BRAND_STEMS)
+    )
+
+
+def _compile_alternation(tokens: Set[str]) -> "re.Pattern[str]":
+    """One word-boundary alternation regex (longest tokens first) instead of N separate searches."""
+    ordered = sorted(tokens, key=len, reverse=True)
+    return re.compile(r"\b(?:" + "|".join(re.escape(t) for t in ordered) + r")\b")
+
+
+_COMPETITOR_PATTERN = _compile_alternation(COMPETITOR_BRANDS)
 
 
 def build_brand_registry(csv_path: str | None = None) -> Set[str]:
     """
-    Builds and caches a comprehensive PRAN brand token registry.
-    Combines the static portfolio with valid dynamic tokens from itemsdb.csv.
-    Strictly filters out generic food category descriptors and competitor tokens.
+    Builds and caches the PRAN brand token registry: the curated portfolio plus
+    brand-like tokens from itemsdb.csv that contain a known PRAN brand stem.
+    Generic category descriptors and competitor tokens are never added.
     """
-    global _EXTENDED_REGISTRY
+    global _EXTENDED_REGISTRY, _PRAN_PATTERN
     if _EXTENDED_REGISTRY is not None:
         return _EXTENDED_REGISTRY
 
@@ -120,68 +150,48 @@ def build_brand_registry(csv_path: str | None = None) -> Set[str]:
     if csv_file.exists():
         try:
             import csv
-            with open(csv_file, "r", encoding="utf-8", errors="replace") as f:
+            with open(csv_file, "r", encoding="utf-8-sig", errors="replace") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
-                    # 1. Inspect Sub Category Name for explicit sub-brands (e.g. 015-DRINKO, 060-Frooto, 272-Bisc-Cream)
+                    # 1. Sub-brands embedded in Sub Category Name (e.g. 015-DRINKO, 060-Frooto)
                     subcat = (row.get("Sub Category Name") or row.get("sub_category_name") or "").strip().lower()
-                    if subcat:
-                        parts = re.split(r"[-_/,\s]+", subcat)
-                        for part in parts:
-                            part_clean = part.strip()
-                            if (
-                                len(part_clean) >= 4
-                                and part_clean not in GENERIC_CATEGORY_WORDS
-                                and not any(comp in part_clean for comp in COMPETITOR_BRANDS)
-                                and not part_clean.isdigit()
-                            ):
-                                registry.add(part_clean)
+                    for part in re.split(r"[-_/,\s]+", subcat):
+                        part_clean = part.strip()
+                        if _is_valid_dynamic_token(part_clean):
+                            registry.add(part_clean)
 
-                    # 2. Inspect Item Name prefixes
-                    name = row.get("Item Name") or row.get("item_name") or ""
-                    if name:
-                        clean_name = name.strip().lower()
-                        words = [w.strip("-,.()") for w in re.split(r"\s+", clean_name) if w.strip("-,.()")]
-                        if words:
-                            first_one = words[0]
-                            # Only add single word if known brand or >=4 chars and not a generic word/competitor
-                            if (
-                                len(first_one) >= 4
-                                and first_one not in GENERIC_CATEGORY_WORDS
-                                and not any(comp in first_one for comp in COMPETITOR_BRANDS)
-                                and not first_one.isdigit()
-                            ):
-                                # Must start with known brand or be in a PRAN-owned line
-                                if any(b in first_one for b in ["pran", "bisk", "froot", "drink", "potat", "mama", "shero", "europ", "noodl"]):
-                                    registry.add(first_one)
-                            if len(words) >= 2:
-                                first_two = f"{words[0]} {words[1]}"
-                                if (
-                                    not any(w in GENERIC_CATEGORY_WORDS for w in [words[0], words[1]])
-                                    and not any(comp in first_two for comp in COMPETITOR_BRANDS)
-                                ):
-                                    if any(b in first_two for b in ["bisk club", "mama cube", "mr noodle", "pran up", "all time"]):
-                                        registry.add(first_two)
+                    # 2. Brand prefixes of Item Name (first word / first two words)
+                    name = (row.get("Item Name") or row.get("item_name") or "").strip().lower()
+                    words = [w.strip("-,.()") for w in re.split(r"\s+", name) if w.strip("-,.()")]
+                    if words and _is_valid_dynamic_token(words[0]):
+                        registry.add(words[0])
+                    if len(words) >= 2:
+                        first_two = f"{words[0]} {words[1]}"
+                        if (
+                            not any(w in GENERIC_CATEGORY_WORDS for w in words[:2])
+                            and not any(comp in first_two for comp in COMPETITOR_BRANDS)
+                            and any(b in first_two for b in ("bisk club", "mama cube", "mr noodle", "pran up", "all time"))
+                        ):
+                            registry.add(first_two)
 
-            logger.info("Brand registry initialized with %d dynamic PRAN brand tokens from %s", len(registry), csv_file)
+            logger.info("Brand registry initialized with %d PRAN brand tokens from %s", len(registry), csv_file)
         except Exception as e:
             logger.warning("Could not auto-extend brand registry from CSV (%s): %s", csv_file, e)
 
+    _PRAN_PATTERN = _compile_alternation({t for t in registry if len(t) >= 3})
     _EXTENDED_REGISTRY = registry
     return _EXTENDED_REGISTRY
 
 
+@lru_cache(maxsize=4096)
 def is_competitor_brand(text: str) -> bool:
     """Return True if text explicitly matches or contains any known competitor brand."""
     if not text:
         return False
-    norm = text.strip().lower()
-    for comp in COMPETITOR_BRANDS:
-        if re.search(rf"\b{re.escape(comp)}\b", norm):
-            return True
-    return False
+    return _COMPETITOR_PATTERN.search(text.strip().lower()) is not None
 
 
+@lru_cache(maxsize=4096)
 def is_known_pran_token(text: str) -> bool:
     """Check if the provided text matches or contains any known PRAN brand token."""
     if not text:
@@ -195,10 +205,4 @@ def is_known_pran_token(text: str) -> bool:
     reg = build_brand_registry()
     if norm in reg:
         return True
-
-    # Word boundary match against PRAN brands
-    for token in reg:
-        if len(token) >= 3 and re.search(rf"\b{re.escape(token)}\b", norm):
-            return True
-
-    return False
+    return _PRAN_PATTERN is not None and _PRAN_PATTERN.search(norm) is not None

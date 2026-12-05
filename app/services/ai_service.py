@@ -20,13 +20,12 @@ import io
 import json
 import logging
 import os
-import tempfile
 import time
 import re
 import socket
-from typing import Any, Dict, List, Optional, Tuple, Set
+from typing import Any, Optional
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -42,19 +41,27 @@ def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 
 socket.getaddrinfo = _ipv4_getaddrinfo
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import hashlib
-from threading import Lock
+from threading import Event, Lock
 import uuid
 
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
-from openai import OpenAI, OpenAIError
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    OpenAI,
+    OpenAIError,
+    RateLimitError,
+)
 import httpx
 
-from app.brands import build_brand_registry, is_known_pran_token, is_competitor_brand
+from app.brands import is_known_pran_token, is_competitor_brand
 from app.config import get_settings
 from app.schemas import (
     AuditSummary,
@@ -64,19 +71,16 @@ from app.schemas import (
     CatalogueSuggestion,
     CompetitorSummary,
     DetectedProductDetail,
-    Detection,
     ImageQualityDetail,
-    IssueDetected,
     PricingAndPromotions,
     PranSummary,
-    RetailExecutionScore,
     ShelfAuditReport,
     ShelfMetrics,
     SkuBreakdownItem,
     SkuStatus,
     TokenUsage,
 )
-from app.services.items_db_service import enrich_product, enrich_products, load_items_db
+from app.services.items_db_service import enrich_names, enrich_product, enrich_products, load_items_db
 from app.services.rules_engine import evaluate_retail_execution
 
 
@@ -230,45 +234,92 @@ class ImageAnalysisCache:
 _IMAGE_CACHE = ImageAnalysisCache()
 
 
-class ShelfAuditCache:
+class VisionResultCache:
     """
-    Thread-safe LRU cache for complete ShelfAuditReport keyed by image SHA-256 + parameters.
-    Returns identical results in <1ms for duplicate scans, re-analysis, and dashboard queries.
+    Thread-safe LRU of raw vision-model output (parsed JSON + token usage) keyed
+    by image SHA-256 + prompt version.
+
+    Only the *model perception* is cached. The deterministic post-processing
+    (brand guardrails, catalogue matching, rules engine) is re-run per request
+    so request-specific inputs — outlet, visit, stage, expected SKUs, SOS
+    target, approved prices — are always honoured. (Caching the finished report
+    previously returned the first request's outlet/visit data for repeat photos.)
     """
 
-    def __init__(self, maxsize: int = 128, ttl_seconds: float = 1800.0):
+    def __init__(self, maxsize: int = 256, ttl_seconds: float = 3600.0):
         self._maxsize = maxsize
         self._ttl = ttl_seconds
-        self._cache: OrderedDict[str, tuple[float, ShelfAuditReport]] = OrderedDict()
+        self._cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         self._lock = Lock()
 
-    def get(self, cache_key: str) -> ShelfAuditReport | None:
+    def get(self, key: str) -> dict[str, Any] | None:
         with self._lock:
-            if cache_key not in self._cache:
+            entry = self._cache.get(key)
+            if entry is None:
                 return None
-            created_at, report = self._cache[cache_key]
+            created_at, value = entry
             if time.time() - created_at > self._ttl:
-                del self._cache[cache_key]
+                del self._cache[key]
                 return None
-            self._cache.move_to_end(cache_key)
-            # Clone with a fresh unique audit_id and timestamp
-            cloned = report.model_copy(deep=True)
-            cloned.audit_id = str(uuid.uuid4())
-            cloned.created_at = datetime.now(timezone.utc)
-            if cloned.token_usage:
-                cloned.token_usage.cached = True
-            return cloned
+            self._cache.move_to_end(key)
+            return value
 
-    def set(self, cache_key: str, report: ShelfAuditReport) -> None:
+    def set(self, key: str, value: dict[str, Any]) -> None:
         with self._lock:
-            if cache_key in self._cache:
-                self._cache.move_to_end(cache_key)
-            elif len(self._cache) >= self._maxsize:
+            self._cache[key] = (time.time(), value)
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._maxsize:
                 self._cache.popitem(last=False)
-            self._cache[cache_key] = (time.time(), report)
 
 
-_SHELF_AUDIT_CACHE = ShelfAuditCache()
+_VISION_CACHE = VisionResultCache()
+
+
+class _SingleFlight:
+    """
+    Collapses concurrent identical requests (double-clicks, client retries,
+    async + sync submissions of the same photo) into ONE model call. Followers
+    block until the leader finishes and receive its result.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._calls: dict[str, list[Any]] = {}
+
+    def do(self, key: str, fn) -> tuple[Any, bool]:
+        """Returns (result, shared) where shared=True if another caller did the work."""
+        with self._lock:
+            call = self._calls.get(key)
+            leader = call is None
+            if leader:
+                call = [Event(), None, None]
+                self._calls[key] = call
+        if not leader:
+            call[0].wait()
+            if call[2] is not None:
+                raise call[2]
+            return call[1], True
+        try:
+            call[1] = fn()
+            return call[1], False
+        except BaseException as exc:
+            call[2] = exc
+            raise
+        finally:
+            with self._lock:
+                self._calls.pop(key, None)
+            call[0].set()
+
+
+_INFLIGHT = _SingleFlight()
+
+_ZERO_USAGE: dict[str, Any] = {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "total_tokens": 0,
+    "estimated_cost_usd": 0.0,
+    "cached": True,
+}
 
 
 # ── Persistent HTTP Connection Pools & Client Singletons ──────────────────────
@@ -314,8 +365,33 @@ def _get_openrouter_client() -> OpenAI:
                     base_url=settings.openrouter_base_url or "https://openrouter.ai/api/v1",
                     api_key=api_key,
                     http_client=http_client,
+                    # Retries are handled by _call_openrouter (retryable errors only);
+                    # SDK retries on top of that multiplied attempts up to 9x.
+                    max_retries=0,
                 )
     return _openrouter_client
+
+
+_gemini_client: "genai.Client | None" = None
+_gemini_client_lock = Lock()
+
+
+def _get_gemini_client() -> "genai.Client":
+    """Reuse one google-genai client (and its connection pool) across requests."""
+    global _gemini_client
+    if _gemini_client is None:
+        with _gemini_client_lock:
+            if _gemini_client is None:
+                _gemini_client = genai.Client(api_key=get_settings().gemini_api_key)
+    return _gemini_client
+
+
+def _is_retryable_openai_error(exc: Exception) -> bool:
+    """Only transient failures are worth retrying: rate limits, timeouts, connection drops, 5xx."""
+    if isinstance(exc, (APITimeoutError, APIConnectionError, RateLimitError, InternalServerError, httpx.TransportError)):
+        return True  # httpx.TransportError: connection dropped mid-stream
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and (status_code == 429 or status_code >= 500)
 
 
 # ── Errors ────────────────────────────────────────────────────────────────────
@@ -348,26 +424,48 @@ def _optimize_image_bytes(raw_data: bytes, max_dim: int = 1024) -> tuple[bytes, 
     while minimizing vision tokens and latency (<10ms processing).
     """
     try:
-        # Fast path: already small JPEG with dimensions within max_dim
-        if len(raw_data) < 350_000 and raw_data.startswith(b"\xff\xd8\xff"):
-            with Image.open(io.BytesIO(raw_data)) as im:
-                w, h = im.size
-                if max(w, h) <= max_dim:
-                    return raw_data, "image/jpeg"
+        with Image.open(io.BytesIO(raw_data)) as src:
+            detected_format = (src.format or "JPEG").upper()
+            w, h = orig_w, orig_h = src.size
+            orientation = 1
+            try:
+                orientation = int(src.getexif().get(0x0112, 1) or 1)
+            except Exception:
+                pass
 
-        with Image.open(io.BytesIO(raw_data)) as im:
-            detected_format = (im.format or "JPEG").upper()
+            # Fast path: small, upright JPEG already within max_dim -> send as-is
+            if (
+                detected_format == "JPEG"
+                and len(raw_data) < 350_000
+                and max(w, h) <= max_dim
+                and orientation == 1
+            ):
+                return raw_data, "image/jpeg"
+
+            im = src
+            if detected_format == "JPEG" and max(w, h) > max_dim:
+                # Let libjpeg decode directly at a reduced DCT scale (never below
+                # max_dim), which is 2-4x faster than decoding all 12 MP and
+                # then resampling. Final Lanczos resize below is unchanged.
+                scale = max_dim / float(max(w, h))
+                im.draft("RGB", (max(1, int(w * scale)), max(1, int(h * scale))))
+
+            # Phone photos store rotation in EXIF; re-encoding drops EXIF, so
+            # apply it to the pixels or the model receives a sideways shelf.
+            if orientation != 1:
+                im = ImageOps.exif_transpose(im)
             if im.mode not in ("RGB", "L"):
                 im = im.convert("RGB")
             w, h = im.size
-            if max(w, h) > max_dim:
-                im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            if max(w, h) > max_dim or orientation != 1:
+                if max(w, h) > max_dim:
+                    im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=85, optimize=False)
                 opt_data = buf.getvalue()
                 logger.info(
                     "Optimized image from %dx%d (%d bytes) to %dx%d (%d bytes)",
-                    w, h, len(raw_data), im.size[0], im.size[1], len(opt_data),
+                    orig_w, orig_h, len(raw_data), im.size[0], im.size[1], len(opt_data),
                 )
                 return opt_data, "image/jpeg"
 
@@ -454,6 +552,148 @@ def _resolve_image_bytes(image_input: str | bytes) -> tuple[bytes, str]:
 _COMPACT_USER_PROMPT = "List visible PRAN products as: product name|quantity"
 
 
+class _AttemptCancelled(Exception):
+    """Raised inside a streaming attempt that lost a hedge race."""
+
+
+class _StreamAttempt:
+    """
+    One streamed chat completion. `settled` is set as soon as the model emits its first
+    output (or the attempt ends), which is what hedging waits on; `cancel()` makes the
+    reader stop and close the stream so the provider stops generating.
+    """
+
+    def __init__(self, client: OpenAI, create_kwargs: dict[str, Any]):
+        self._client = client
+        self._kwargs = create_kwargs
+        self.settled = Event()
+        self._cancelled = Event()
+        self._stream: Any = None
+        self.started = time.perf_counter()
+        self.model = create_kwargs.get("model")
+        self.ttft: float | None = None  # seconds until the first output token
+
+    def cancel(self) -> None:
+        """Stop this attempt now: closing the HTTP stream aborts a reader blocked on the network."""
+        self._cancelled.set()
+        stream = self._stream
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def run(self) -> tuple[str, Any, float | None]:
+        parts: list[str] = []
+        usage = None
+        try:
+            stream = self._client.chat.completions.create(
+                **self._kwargs, stream=True, stream_options={"include_usage": True},
+            )
+            self._stream = stream
+            if self._cancelled.is_set():
+                stream.close()
+                raise _AttemptCancelled()
+            try:
+                for chunk in stream:
+                    if self._cancelled.is_set():
+                        raise _AttemptCancelled()
+                    if chunk.choices:
+                        delta = chunk.choices[0].delta
+                        text = getattr(delta, "content", None) if delta else None
+                        if text or (delta is not None and getattr(delta, "reasoning", None)):
+                            if self.ttft is None:
+                                self.ttft = time.perf_counter() - self.started
+                            self.settled.set()  # (reasoning tokens also prove the model is alive)
+                        if text:
+                            parts.append(text)
+                    if getattr(chunk, "usage", None):
+                        usage = chunk.usage
+            except Exception:
+                if self._cancelled.is_set():
+                    raise _AttemptCancelled() from None
+                raise
+            finally:
+                stream.close()
+            return "".join(parts), usage, self.ttft
+        finally:
+            self.settled.set()
+
+
+_HEDGE_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="ai-hedge")
+
+# Recent time-to-first-token samples. The hedge delay tracks their 95th percentile so that
+# backups go out for roughly the slowest 5% of calls whatever the provider's speed today.
+_TTFT_SAMPLES: "deque[float]" = deque(maxlen=100)
+_TTFT_LOCK = Lock()
+_MIN_TTFT_SAMPLES = 20
+
+
+def _record_ttft(seconds: float) -> None:
+    with _TTFT_LOCK:
+        _TTFT_SAMPLES.append(seconds)
+
+
+def _hedge_delay(floor: float) -> float:
+    """max(configured floor, p95 of recent time-to-first-token); just the floor until enough samples."""
+    with _TTFT_LOCK:
+        samples = sorted(_TTFT_SAMPLES)
+    if len(samples) < _MIN_TTFT_SAMPLES:
+        return floor
+    return max(floor, samples[int(0.95 * (len(samples) - 1))])
+
+
+def _hedged_completion(
+    client: OpenAI,
+    create_kwargs: dict[str, Any],
+    hedge_after: float,
+    hedge_model: str = "",
+) -> tuple[str, Any, float | None]:
+    """
+    Run a streamed completion; if no output has arrived after `hedge_after` seconds, start
+    one identical backup request and return whichever finishes successfully first
+    ("hedged requests", The Tail at Scale). The slower attempt is cancelled. The backup can
+    target `hedge_model` so it does not queue behind the same congested capacity.
+    """
+    primary = _StreamAttempt(client, create_kwargs)
+    if hedge_after <= 0:
+        result = primary.run()
+        if primary.ttft is not None:
+            _record_ttft(primary.ttft)
+        return result
+
+    delay = _hedge_delay(hedge_after)
+    attempts = {_HEDGE_POOL.submit(primary.run): primary}
+    if not primary.settled.wait(delay):
+        backup_kwargs = dict(create_kwargs)
+        if hedge_model:
+            backup_kwargs["model"] = hedge_model
+        logger.warning("No model output after %.1fs: sending hedged backup request (%s)", delay, backup_kwargs.get("model"))
+        backup = _StreamAttempt(client, backup_kwargs)
+        attempts[_HEDGE_POOL.submit(backup.run)] = backup
+
+    pending = set(attempts)
+    first_error: BaseException | None = None
+    while pending:
+        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+        for fut in done:
+            exc = fut.exception()
+            if exc is None:
+                for other in pending:
+                    attempts[other].cancel()
+                # The primary's time-to-first-token (or a lower bound if it never produced one)
+                # keeps the p95 honest even when a backup wins.
+                _record_ttft(primary.ttft if primary.ttft is not None else time.perf_counter() - primary.started)
+                if len(attempts) > 1:
+                    winner = attempts[fut]
+                    logger.info("Hedged request answered by the %s attempt (%s)",
+                                "primary" if winner is primary else "backup", winner.model)
+                return fut.result()
+            if first_error is None and not isinstance(exc, _AttemptCancelled):
+                first_error = exc
+    raise first_error or AIServiceError("All hedged attempts were cancelled")
+
+
 def _call_openrouter(
     image_bytes: bytes,
     mime_type: str,
@@ -473,20 +713,27 @@ def _call_openrouter(
     model_name = settings.openrouter_model or "google/gemini-3.7-flash"
     logger.info("Calling OpenRouter with model: %s (base_url: %s, json_mode: %s)", model_name, settings.openrouter_base_url, response_json)
 
-    max_retries = 3
-    retry_delay = 3.0
+    max_attempts = 1 + max(0, int(getattr(settings, "ai_max_retries", 2) or 0))
+    retry_delay = 1.0
     last_exc: Exception | None = None
 
-    for attempt in range(1, max_retries + 1):
+    extra_body: dict[str, Any] = {}
+    # Reasoning control for Gemini thinking models. Gemini 3.x rejects disabling
+    # reasoning ("Reasoning is mandatory"), so "none" is mapped to "minimal".
+    if "gemini" in model_name or "thinking" in model_name:
+        effort = str(getattr(settings, "openrouter_reasoning_effort", "low") or "low").lower()
+        if effort == "none":
+            effort = "minimal"
+        if effort not in ("minimal", "low", "medium", "high"):
+            effort = "low"
+        extra_body["reasoning"] = {"effort": effort}
+    # Same model, fastest healthy host: OpenRouter routes to the lowest-latency provider.
+    provider_sort = str(getattr(settings, "openrouter_provider_sort", "") or "").lower()
+    if provider_sort in ("latency", "throughput", "price"):
+        extra_body["provider"] = {"sort": provider_sort}
+
+    for attempt in range(1, max_attempts + 1):
         try:
-            extra_body: dict[str, Any] = {}
-            # Apply reasoning configuration for Gemini 3.7 Flash thinking models
-            if "3.7" in model_name or "thinking" in model_name:
-                effort = str(getattr(settings, "openrouter_reasoning_effort", "low") or "low").lower()
-                if effort in ("low", "medium", "high"):
-                    extra_body["reasoning"] = {"effort": effort}
-                else:
-                    extra_body["reasoning"] = {"effort": "low"}
 
             max_tokens_val = int(getattr(settings, "openrouter_max_tokens", 6000) or 6000)
             create_kwargs: dict[str, Any] = {
@@ -523,9 +770,12 @@ def _call_openrouter(
             if extra_body:
                 create_kwargs["extra_body"] = extra_body
 
-            response = client.chat.completions.create(**create_kwargs)
-            raw_text = response.choices[0].message.content or ""
-            usage = response.usage
+            call_started = time.perf_counter()
+            raw_text, usage, ttft = _hedged_completion(
+                client, create_kwargs,
+                float(getattr(settings, "ai_hedge_after_seconds", 0) or 0),
+                str(getattr(settings, "ai_hedge_model", "") or ""),
+            )
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
             output_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
             total_tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else (prompt_tokens + output_tokens)
@@ -533,8 +783,8 @@ def _call_openrouter(
             cost = calculate_token_cost(prompt_tokens, output_tokens)
 
             logger.info(
-                "OpenRouter Token usage: in=%d, out=%d, total=%d, cost=$%.6f",
-                prompt_tokens, output_tokens, total_tokens, cost,
+                "OpenRouter Token usage: in=%d, out=%d, total=%d, cost=$%.6f | first token %.2fs, total %.2fs",
+                prompt_tokens, output_tokens, total_tokens, cost, ttft or 0.0, time.perf_counter() - call_started,
             )
 
             return raw_text, {
@@ -543,17 +793,20 @@ def _call_openrouter(
                 "total_tokens": total_tokens,
                 "estimated_cost_usd": cost,
             }
-        except OpenAIError as exc:
-            logger.warning("OpenRouter API error on attempt %d/%d: %s", attempt, max_retries, exc)
+        except (OpenAIError, httpx.TransportError) as exc:
             last_exc = exc
-            if attempt < max_retries:
+            if attempt < max_attempts and _is_retryable_openai_error(exc):
+                logger.warning(
+                    "OpenRouter transient error on attempt %d/%d, retrying in %.1fs: %s",
+                    attempt, max_attempts, retry_delay, exc,
+                )
                 time.sleep(retry_delay)
                 retry_delay *= 2
                 continue
             raise AIServiceError(f"OpenRouter API error: {exc}") from exc
         except Exception as exc:
             raise AIServiceError(f"Unexpected error calling OpenRouter: {exc}") from exc
-    raise AIServiceError(f"OpenRouter call failed after {max_retries} attempts: {last_exc}")
+    raise AIServiceError(f"OpenRouter call failed after {max_attempts} attempts: {last_exc}")
 
 
 def _call_gemini_direct(
@@ -580,12 +833,12 @@ def _call_gemini_direct(
     elif thinking_level in ("low", "medium", "high"):
         thinking_config = types.ThinkingConfig(thinking_level=thinking_level)
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = _get_gemini_client()
     model_name: str = settings.gemini_model
     logger.info("Calling Gemini direct model: %s (thinking_budget=%s, json_mode=%s)", model_name, thinking_budget, response_json)
 
-    max_retries = 3
-    retry_delay = 5.0
+    max_retries = 1 + max(0, int(getattr(settings, "ai_max_retries", 2) or 0))
+    retry_delay = 2.0
     last_exc: Exception | None = None
 
     for attempt in range(1, max_retries + 1):
@@ -656,12 +909,16 @@ def openrouter_chat_completion(
     """
     settings = get_settings()
     client = _get_openrouter_client()
-    return client.chat.completions.create(
-        model=model or settings.openrouter_model or "google/gemini-3.7-flash",
-        messages=messages,
-        max_tokens=min(int(getattr(settings, "openrouter_max_tokens", 2000) or 2000), 2000),
-        stream=stream,
-    )
+    try:
+        return client.chat.completions.create(
+            model=model or settings.openrouter_model or "google/gemini-3.7-flash",
+            messages=messages,
+            max_tokens=min(int(getattr(settings, "openrouter_max_tokens", 2000) or 2000), 2000),
+            stream=stream,
+        )
+    except OpenAIError as exc:
+        # Surface as a 502 from the router instead of an unhandled 500.
+        raise AIServiceError(f"OpenRouter API error: {exc}") from exc
 
 
 # ── Parse helpers ────────────────────────────────────────────────────────────
@@ -727,6 +984,35 @@ def _parse_ai_response(raw_text: str) -> list[dict[str, Any]]:
 # ── Main function ─────────────────────────────────────────────────────────────
 
 
+def _call_vision_model(
+    image_bytes: bytes,
+    mime_type: str,
+    prompt: str | None = None,
+    system_prompt: str = SYSTEM_PROMPT,
+    response_json: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Route a vision call to OpenRouter or Gemini Direct according to AI_PROVIDER and available keys."""
+    settings = get_settings()
+    provider = (getattr(settings, "ai_provider", "openrouter") or "openrouter").lower()
+    has_openrouter_key = bool(settings.openrouter_api_key and "YOUR_OPENROUTER" not in settings.openrouter_api_key)
+    has_gemini_key = bool(settings.gemini_api_key and "YOUR_GEMINI" not in settings.gemini_api_key)
+
+    use_gemini = (provider == "gemini" and has_gemini_key) or (not has_openrouter_key and has_gemini_key)
+    if use_gemini:
+        kwargs: dict[str, Any] = {"system_prompt": system_prompt, "response_json": response_json}
+        if prompt is not None:
+            kwargs["prompt"] = prompt
+        return _call_gemini_direct(image_bytes, mime_type, **kwargs)
+    if has_openrouter_key:
+        return _call_openrouter(
+            image_bytes, mime_type,
+            prompt=prompt if prompt is not None else _COMPACT_USER_PROMPT,
+            system_prompt=system_prompt,
+            response_json=response_json,
+        )
+    raise AIServiceError("OPENROUTER_API_KEY (or GEMINI_API_KEY) is not set. Add your API key to .env file.")
+
+
 def analyze_rack_image(image_input: str | bytes) -> dict[str, Any]:
     """
     Analyze rack photo using OpenRouter (google/gemini-3.7-flash) or Google Gemini Direct:
@@ -762,25 +1048,17 @@ def analyze_rack_image(image_input: str | bytes) -> dict[str, Any]:
         logger.info("ImageAnalysisCache hit for hash %s... returning cached result (0 AI tokens)", image_hash[:12])
         return cached_res
 
-    # ── Step 2: Route call to OpenRouter or Gemini Direct ─────────────────────
-    provider = (getattr(settings, "ai_provider", "openrouter") or "openrouter").lower()
-    has_openrouter_key = bool(settings.openrouter_api_key and "YOUR_OPENROUTER" not in settings.openrouter_api_key)
-    has_gemini_key = bool(settings.gemini_api_key and "YOUR_GEMINI" not in settings.gemini_api_key)
+    # ── Step 2-5: one model call per distinct image, even under concurrency ───
+    result, shared = _INFLIGHT.do(
+        f"rack:{image_hash}", lambda: _analyze_rack_uncached(image_bytes, mime_type, image_hash)
+    )
+    if shared:
+        return {**result, "token_usage": dict(_ZERO_USAGE), "cached": True}
+    return result
 
-    raw_text: str = ""
-    token_usage: dict[str, Any] = {}
 
-    if provider == "openrouter" and has_openrouter_key:
-        raw_text, token_usage = _call_openrouter(image_bytes, mime_type)
-    elif provider == "gemini" and has_gemini_key:
-        raw_text, token_usage = _call_gemini_direct(image_bytes, mime_type)
-    elif has_openrouter_key:
-        raw_text, token_usage = _call_openrouter(image_bytes, mime_type)
-    elif has_gemini_key:
-        raw_text, token_usage = _call_gemini_direct(image_bytes, mime_type)
-    else:
-        # If no key is set yet, give clear guidance
-        raise AIServiceError("OPENROUTER_API_KEY (or GEMINI_API_KEY) is not set. Add your API key to .env file.")
+def _analyze_rack_uncached(image_bytes: bytes, mime_type: str, image_hash: str) -> dict[str, Any]:
+    raw_text, token_usage = _call_vision_model(image_bytes, mime_type)
 
     # ── Step 3: Parse model output ─────────────────────────────────────────────
     # Uses pipe-delimited parser first (primary format), JSON as fallback.
@@ -819,6 +1097,28 @@ def analyze_rack_image(image_input: str | bytes) -> dict[str, Any]:
     }
     _IMAGE_CACHE.set(image_hash, final_result)
     return final_result
+
+
+_AUDIT_USER_PROMPT = (
+    "Audit this retail shelf photo in image-only mode. Identify all PRAN products and visible competitor items.\n"
+    "Return concise, high-precision results in valid JSON strictly adhering to the schema."
+)
+
+
+def _to_float(val: Any, default: float = 0.0) -> float:
+    """Lenient numeric parse for model output ("45%", "Tk 25", None, 12) -> float."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        m = re.search(r"[-+]?\d*\.?\d+", val.replace(",", ""))
+        if m:
+            try:
+                return float(m.group(0))
+            except ValueError:
+                return default
+    return default
 
 
 def _parse_merchandising_json(raw_text: str) -> dict[str, Any]:
@@ -919,64 +1219,35 @@ def analyze_shelf_audit(
 
     image_bytes, mime_type = _resolve_image_bytes(image_input)
 
-    # ── Step 1b: Exact Image Cache Check (<1ms response for repeat audits) ─────
+    # ── Step 1b: Vision cache + in-flight de-duplication (0 tokens on repeats) ─
     image_hash = hashlib.sha256(image_bytes).hexdigest()
     prompt_version = getattr(settings, "prompt_version", "v3_image_only")
-    rules_version = getattr(settings, "rules_version", "v3_image_only")
-    cache_key = f"{image_hash}:{prompt_version}:{rules_version}"
-    cached_report = _SHELF_AUDIT_CACHE.get(cache_key)
-    if cached_report is not None:
-        logger.info("ShelfAuditCache hit for hash %s... returning cached report (<1ms)", image_hash[:12])
-        return cached_report
+    cache_key = f"{image_hash}:{prompt_version}:{getattr(settings, 'openrouter_model', '')}"
 
-    provider = (getattr(settings, "ai_provider", "openrouter") or "openrouter").lower()
-    has_openrouter_key = bool(settings.openrouter_api_key and "YOUR_OPENROUTER" not in settings.openrouter_api_key)
-    has_gemini_key = bool(settings.gemini_api_key and "YOUR_GEMINI" not in settings.gemini_api_key)
-
-    raw_text: str = ""
-    token_usage_dict: dict[str, Any] = {}
-
-    user_audit_prompt = (
-        "Audit this retail shelf photo in image-only mode. Identify all PRAN products and visible competitor items.\n"
-        "Return concise, high-precision results in valid JSON strictly adhering to the schema."
-    )
-
-    if provider == "openrouter" and has_openrouter_key:
-        raw_text, token_usage_dict = _call_openrouter(
-            image_bytes,
-            mime_type,
-            prompt=user_audit_prompt,
-            system_prompt=MERCHANDISING_SYSTEM_PROMPT,
-            response_json=True,
-        )
-    elif provider == "gemini" and has_gemini_key:
-        raw_text, token_usage_dict = _call_gemini_direct(
-            image_bytes,
-            mime_type,
-            prompt=user_audit_prompt,
-            system_prompt=MERCHANDISING_SYSTEM_PROMPT,
-            response_json=True,
-        )
-    elif has_openrouter_key:
-        raw_text, token_usage_dict = _call_openrouter(
-            image_bytes,
-            mime_type,
-            prompt=user_audit_prompt,
-            system_prompt=MERCHANDISING_SYSTEM_PROMPT,
-            response_json=True,
-        )
-    elif has_gemini_key:
-        raw_text, token_usage_dict = _call_gemini_direct(
-            image_bytes,
-            mime_type,
-            prompt=user_audit_prompt,
-            system_prompt=MERCHANDISING_SYSTEM_PROMPT,
-            response_json=True,
-        )
+    vision = _VISION_CACHE.get(cache_key)
+    if vision is not None:
+        logger.info("Vision cache hit for hash %s... (0 AI tokens)", image_hash[:12])
+        token_usage_dict = dict(_ZERO_USAGE)
     else:
-        raise AIServiceError("OPENROUTER_API_KEY (or GEMINI_API_KEY) is not set. Add your API key to .env file.")
+        def _run_vision() -> dict[str, Any]:
+            raw, usage = _call_vision_model(
+                image_bytes,
+                mime_type,
+                prompt=_AUDIT_USER_PROMPT,
+                system_prompt=MERCHANDISING_SYSTEM_PROMPT,
+                response_json=True,
+            )
+            parsed = _parse_merchandising_json(raw)
+            result = {"parsed_json": parsed, "token_usage": usage}
+            # Do not cache the generic fallback produced for unparseable output.
+            if parsed.get("detected_products") or parsed.get("shelf_metrics", {}).get("measurement_type") != "unavailable":
+                _VISION_CACHE.set(cache_key, result)
+            return result
 
-    parsed_json = _parse_merchandising_json(raw_text)
+        vision, shared = _INFLIGHT.do(f"audit:{cache_key}", _run_vision)
+        token_usage_dict = dict(_ZERO_USAGE) if shared else vision["token_usage"]
+
+    parsed_json = vision["parsed_json"]
 
     # 1. Parse raw detected products & brand classification
     raw_products = parsed_json.get("detected_products") or []
@@ -986,6 +1257,8 @@ def analyze_shelf_audit(
     match_threshold = float(getattr(settings, "catalogue_match_threshold", 0.78))
     margin_min = float(getattr(settings, "catalogue_margin_min", 0.05))
 
+    # Pass 1: parse and classify every detection (pure CPU, no I/O)
+    staged: list[dict[str, Any]] = []
     for item in raw_products:
         if not isinstance(item, dict):
             continue
@@ -993,14 +1266,9 @@ def analyze_shelf_audit(
         raw_brand = str(item.get("brand") or "").strip()
         raw_bclass = str(item.get("brand_class") or "").strip().lower()
         brand_evidence = str(item.get("brand_evidence") or "").strip()
-        try:
-            brand_confidence = float(item.get("brand_confidence") or 0.85)
-        except (ValueError, TypeError):
-            brand_confidence = 0.85
+        brand_confidence = _to_float(item.get("brand_confidence") or 0.85, 0.85)
 
-        variant = item.get("variant")
-        facing = item.get("facing_count") or item.get("facings") or 1
-        facing_int = int(facing) if isinstance(facing, (int, float)) and facing > 0 else 1
+        facing_int = max(1, int(_to_float(item.get("facing_count") or item.get("facings"), 1.0)))
         shelf_level = str(item.get("shelf_level") or "eye_level").lower()
         confidence = str(item.get("confidence") or "high")
         bbox = item.get("bounding_box_normalized") or item.get("bbox")
@@ -1037,78 +1305,86 @@ def analyze_shelf_audit(
             brand_class = BrandClass.UNKNOWN
             brand = "Unknown"
 
-        # Catalogue enrichment with SkuStatus (MATCHED, CANDIDATE, UNKNOWN_PRAN, NOT_APPLICABLE)
+        lookup_name = None
+        if brand_class == BrandClass.PRAN:
+            # Include brand context in query if not already present
+            lookup_name = p_name
+            if brand and brand.lower() not in ("unknown", "competitor") and brand.lower() not in p_name.lower():
+                lookup_name = f"{brand} {p_name}".strip()
+
+        staged.append({
+            "p_name": p_name, "brand": brand, "brand_class": brand_class,
+            "brand_evidence": brand_evidence, "brand_confidence": brand_confidence,
+            "variant": item.get("variant"), "facing": facing_int, "shelf_level": shelf_level,
+            "confidence": confidence, "bbox": bbox, "lookup_name": lookup_name,
+        })
+
+    # Pass 2: catalogue lookups for all PRAN detections in ONE batched embedding pass
+    lookup_names = [st["lookup_name"] for st in staged if st["lookup_name"]]
+    try:
+        batched = enrich_names(lookup_names, top_k=3) if lookup_names else []
+    except Exception as exc:
+        logger.warning("Batched catalogue enrichment failed (%s); continuing without SKU matches.", exc)
+        batched = [[] for _ in lookup_names]
+    match_iter = iter(batched)
+
+    # Pass 3: assemble detections with SkuStatus (MATCHED, CANDIDATE, UNKNOWN_PRAN, NOT_APPLICABLE)
+    for st in staged:
         suggestions: list[CatalogueSuggestion] = []
         candidates: list[CatalogueSuggestion] = []
         sku_code: str | None = None
         matched = False
 
-        if brand_class == BrandClass.PRAN:
-            try:
-                # Include brand context in query if not already present
-                lookup_name = p_name
-                if brand and brand.lower() not in ("unknown", "competitor") and brand.lower() not in p_name.lower():
-                    lookup_name = f"{brand} {p_name}".strip()
-                matches = enrich_product(lookup_name, top_k=3)
-                if matches:
-                    top_conf, top_row = matches[0]
-                    second_conf = matches[1][0] if len(matches) > 1 else 0.0
-                    margin = top_conf - second_conf
+        if st["brand_class"] == BrandClass.PRAN:
+            matches = next(match_iter, [])
+            sku_status = SkuStatus.UNKNOWN_PRAN
+            if matches:
+                top_conf, top_row = matches[0]
+                second_conf = matches[1][0] if len(matches) > 1 else 0.0
+                margin = top_conf - second_conf
 
-                    formatted_matches = [
-                        CatalogueSuggestion(
-                            sub_category_name=row.get("Sub Category Name", ""),
-                            sub_category_code=row.get("Sub Category Code", ""),
-                            category_name=row.get("Category Name", ""),
-                            category_code=row.get("Category Code", ""),
-                            item_name=row.get("Item Name", ""),
-                            item_code=row.get("Item Code", ""),
-                            item_image_url=row.get("Item Image URL", ""),
-                            confidence=round(float(conf), 3),
-                        )
-                        for conf, row in matches
-                    ]
+                formatted_matches = [
+                    CatalogueSuggestion(
+                        sub_category_name=row.get("Sub Category Name", ""),
+                        sub_category_code=row.get("Sub Category Code", ""),
+                        category_name=row.get("Category Name", ""),
+                        category_code=row.get("Category Code", ""),
+                        item_name=row.get("Item Name", ""),
+                        item_code=row.get("Item Code", ""),
+                        item_image_url=row.get("Item Image URL", ""),
+                        confidence=round(float(conf), 3),
+                    )
+                    for conf, row in matches
+                ]
 
-                    if top_conf >= match_threshold and margin >= margin_min:
-                        sku_status = SkuStatus.MATCHED
-                        sku_code = str(top_row.get("Item Code", ""))
-                        matched = True
-                        suggestions = formatted_matches[:1]
-                    elif top_conf >= sim_threshold:
-                        sku_status = SkuStatus.CANDIDATE
-                        sku_code = str(top_row.get("Item Code", ""))
-                        candidates = formatted_matches[:3]
-                        suggestions = formatted_matches[:3]
-                        matched = False
-                    else:
-                        sku_status = SkuStatus.UNKNOWN_PRAN
-                        matched = False
-                else:
-                    sku_status = SkuStatus.UNKNOWN_PRAN
-                    matched = False
-            except Exception as e:
-                logger.warning("Catalogue enrichment lookup error for %s: %s", p_name, e)
-                sku_status = SkuStatus.UNKNOWN_PRAN
-                matched = False
+                if top_conf >= match_threshold and margin >= margin_min:
+                    sku_status = SkuStatus.MATCHED
+                    sku_code = str(top_row.get("Item Code", ""))
+                    matched = True
+                    suggestions = formatted_matches[:1]
+                elif top_conf >= sim_threshold:
+                    sku_status = SkuStatus.CANDIDATE
+                    sku_code = str(top_row.get("Item Code", ""))
+                    candidates = formatted_matches[:3]
+                    suggestions = formatted_matches[:3]
         else:
             sku_status = SkuStatus.NOT_APPLICABLE
-            matched = False
 
         detected_products_list.append(
             DetectedProductDetail(
-                brand=brand,
-                brand_class=brand_class,
-                brand_evidence=brand_evidence,
-                brand_confidence=brand_confidence,
-                product_name=p_name or "Unknown Item",
-                variant=variant,
+                brand=st["brand"],
+                brand_class=st["brand_class"],
+                brand_evidence=st["brand_evidence"],
+                brand_confidence=st["brand_confidence"],
+                product_name=st["p_name"] or "Unknown Item",
+                variant=st["variant"],
                 sku=sku_code,
                 sku_code=sku_code,
                 sku_status=sku_status,
-                facing_count=facing_int,
-                shelf_level=shelf_level,
-                bounding_box_normalized=bbox if isinstance(bbox, list) else None,
-                confidence=confidence,
+                facing_count=st["facing"],
+                shelf_level=st["shelf_level"],
+                bounding_box_normalized=st["bbox"] if isinstance(st["bbox"], list) else None,
+                confidence=st["confidence"],
                 catalogue_suggestions=suggestions if suggestions else None,
                 candidates=candidates if candidates else None,
                 matched=matched,
@@ -1136,23 +1412,29 @@ def analyze_shelf_audit(
     raw_pran_share = raw_metrics.get("pran_shelf_share_pct")
     raw_comp_share = raw_metrics.get("competitor_shelf_share_pct")
 
+    raw_pran_val = _to_float(raw_pran_share, 0.0)
+    raw_comp_val = _to_float(raw_comp_share, 0.0)
+
     if pran_facings == 0:
         pran_share = 0.0
-    elif raw_pran_share is not None and float(raw_pran_share) > 0:
-        pran_share = float(raw_pran_share)
+    elif raw_pran_val > 0:
+        pran_share = min(100.0, raw_pran_val)
     elif total_facings > 0 and pran_facings > 0:
         pran_share = round((pran_facings / total_facings * 100.0), 1)
     else:
         pran_share = 0.0
 
-    if raw_comp_share is not None and float(raw_comp_share) > 0:
-        comp_share = float(raw_comp_share)
+    if raw_comp_val > 0:
+        comp_share = min(100.0, raw_comp_val)
     else:
         comp_share = round(max(0.0, 100.0 - pran_share), 1) if (total_facings > 0 or pran_share > 0) else 0.0
+    if pran_share + comp_share > 100.0:
+        # Shares are of the same shelf width and cannot exceed 100% together.
+        comp_share = round(max(0.0, 100.0 - pran_share), 1)
 
     raw_arr = raw_metrics.get("arrangement_score")
     if raw_arr is not None:
-        arr_score = float(raw_arr)
+        arr_score = _to_float(raw_arr, 0.0)
         if 0 < arr_score <= 10.0:
             arr_score = arr_score * 10.0
     elif total_facings > 0:
@@ -1164,7 +1446,7 @@ def analyze_shelf_audit(
     shelf_metrics = ShelfMetrics(
         pran_shelf_share_pct=float(pran_share),
         competitor_shelf_share_pct=float(comp_share),
-        empty_shelf_share_pct=float(raw_metrics.get("empty_shelf_share_pct") or 0.0),
+        empty_shelf_share_pct=max(0.0, min(100.0, _to_float(raw_metrics.get("empty_shelf_share_pct"), 0.0))),
         pran_facing_count=pran_facings,
         competitor_facing_count=comp_facings,
         arrangement_score=arr_score,
@@ -1234,7 +1516,7 @@ def analyze_shelf_audit(
 
     raw_iq = parsed_json.get("image_quality") or {}
     if isinstance(raw_iq, dict):
-        iq_score = float(raw_iq.get("score") or 0.85)
+        iq_score = _to_float(raw_iq.get("score"), 0.85) or 0.85
         iq_issues = list(raw_iq.get("issues") or [])
     else:
         iq_score = 0.85
@@ -1307,6 +1589,7 @@ def analyze_shelf_audit(
         output_tokens=int(token_usage_dict.get("output_tokens") or 0),
         total_tokens=int(token_usage_dict.get("total_tokens") or 0),
         estimated_cost_usd=float(token_usage_dict.get("estimated_cost_usd") or 0.0),
+        cached=bool(token_usage_dict.get("cached", False)),
     )
 
     audit_id = str(uuid.uuid4())
@@ -1343,7 +1626,6 @@ def analyze_shelf_audit(
         image_url=image_input if isinstance(image_input, str) and image_input.startswith("http") else "",
         created_at=datetime.now(timezone.utc),
     )
-    _SHELF_AUDIT_CACHE.set(cache_key, report)
     return report
 
 
@@ -1472,7 +1754,7 @@ def count_tokens_direct(
     # Attempt live count with genai client
     if settings.gemini_api_key:
         try:
-            client = genai.Client(api_key=settings.gemini_api_key)
+            client = _get_gemini_client()
             result = client.models.count_tokens(
                 model=model_name,
                 contents=contents,
